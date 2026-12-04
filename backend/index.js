@@ -6,70 +6,120 @@ const cors = require('cors');
 const app = express();
 const server = http.createServer(app);
 
-// Configuração do CORS
 app.use(cors());
 app.use(express.json());
 
-// Configuração do Socket.io para a Fila em Tempo Real
 const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
+  cors: { origin: '*', methods: ['GET', 'POST'] },
 });
 
-// Fila em memória (para protótipo inicial, depois passamos para o PostgreSQL)
+// Tempo médio de cada atendimento (minutos) - usado para estimar a espera
+const TEMPO_MEDIO_MIN = 10;
+
+// Chave simples para liberar o painel do médico (defina MEDICO_KEY no Render)
+const MEDICO_KEY = process.env.MEDICO_KEY || '';
+if (!MEDICO_KEY) {
+  console.warn('ATENCAO: MEDICO_KEY nao definida. Qualquer cliente pode se declarar medico.');
+}
+
+// Fila em memória (protótipo)
 let filaPacientes = [];
+
+function nomeCurto(nome = 'Paciente') {
+  const partes = String(nome).trim().split(/\s+/);
+  return partes.length > 1 ? `${partes[0]} ${partes[1][0]}.` : partes[0];
+}
+
+// Envia a fila para cada público com o nível de detalhe correto
+function transmitirFila() {
+  const total = filaPacientes.length;
+
+  // MÉDICOS: fila completa (nome, motivo, triagem, id)
+  io.to('medicos').emit('filaMedico', filaPacientes);
+
+  // PACIENTES: só nome abreviado, sem motivo/triagem de ninguém e sem id
+  const publica = filaPacientes.map((p, i) => ({
+    posicao: i + 1,
+    nome: nomeCurto(p.nome),
+  }));
+  io.emit('atualizacaoFila', { fila: publica, total, tempoMedioMin: TEMPO_MEDIO_MIN });
+
+  // Cada paciente recebe a própria posição
+  filaPacientes.forEach((p, i) => {
+    io.to(p.id).emit('minhaPosicao', {
+      posicao: i + 1,
+      total,
+      esperaMin: (i + 1) * TEMPO_MEDIO_MIN,
+    });
+  });
+}
 
 io.on('connection', (socket) => {
   console.log('Novo usuário conectado:', socket.id);
-
-  // Enviar o status inicial da fila para quem acabou de entrar
-  socket.emit('atualizacaoFila', filaPacientes);
-
-  // Evento: Paciente entra na fila
-  socket.on('entrarFila', (paciente) => {
-    const novoPaciente = { id: socket.id, nome: paciente.nome, queixa: paciente.queixa, entrada: new Date() };
-    filaPacientes.push(novoPaciente);
-    console.log(`${paciente.nome} entrou na fila.`);
-    
-    // Notifica todo mundo (médicos e pacientes) que a fila atualizou
-    io.emit('atualizacaoFila', filaPacientes);
+  socket.emit('atualizacaoFila', {
+    fila: filaPacientes.map((p, i) => ({ posicao: i + 1, nome: nomeCurto(p.nome) })),
+    total: filaPacientes.length,
+    tempoMedioMin: TEMPO_MEDIO_MIN,
   });
 
-  // Evento: Médico puxa o próximo paciente (Remove da fila)
-  socket.on('atenderProximo', (medicoId) => {
-    if (filaPacientes.length > 0) {
-      const pacienteAtendido = filaPacientes.shift();
-      const salaVideo = `dr-feridas-${pacienteAtendido.id}`;
-      
-      console.log(`Paciente ${pacienteAtendido.nome} encaminhado para a sala de vídeo: ${salaVideo}`);
-      
-      // Avisa o paciente que é a vez dele e manda o link
-      io.to(pacienteAtendido.id).emit('suaVez', { medico: medicoId, salaVideo: salaVideo });
-      
-      // Avisa o médico qual é a sala que ele deve entrar
-      socket.emit('entrarNaSalaMedico', { salaVideo: salaVideo, pacienteNome: pacienteAtendido.nome });
-      
-      // Atualiza a fila para todos os outros
-      io.emit('atualizacaoFila', filaPacientes);
+  // Médico se identifica e passa a receber a fila completa
+  socket.on('entrarComoMedico', (dados) => {
+    if (MEDICO_KEY && (!dados || dados.chave !== MEDICO_KEY)) {
+      socket.emit('acessoNegado');
+      return;
     }
+    socket.join('medicos');
+    socket.data.medico = true;
+    socket.emit('filaMedico', filaPacientes);
+  });
+
+  // Paciente entra na fila depois da triagem
+  socket.on('entrarFila', (paciente) => {
+    if (filaPacientes.some((p) => p.id === socket.id)) return;
+    filaPacientes.push({
+      id: socket.id,
+      nome: paciente.nome,
+      motivo: paciente.motivo || 'Não informado',
+      triagem: paciente.triagem || '',
+      entrada: new Date(),
+    });
+    console.log(`${paciente.nome} entrou na fila.`);
+    transmitirFila();
+  });
+
+  // Paciente sai da fila por conta própria
+  socket.on('sairFila', () => {
+    filaPacientes = filaPacientes.filter((p) => p.id !== socket.id);
+    transmitirFila();
+  });
+
+  // SÓ MÉDICO: chama o próximo
+  socket.on('atenderProximo', (medicoNome) => {
+    if (!socket.data.medico) return;
+    if (filaPacientes.length === 0) return;
+
+    const paciente = filaPacientes.shift();
+    const salaVideo = `dr-feridas-${paciente.id}`;
+    console.log(`Paciente ${paciente.nome} -> sala ${salaVideo}`);
+
+    io.to(paciente.id).emit('suaVez', { medico: medicoNome, salaVideo });
+    socket.emit('entrarNaSalaMedico', { salaVideo, pacienteNome: paciente.nome });
+
+    // A fila anda para todos os pacientes que ficaram
+    transmitirFila();
   });
 
   socket.on('disconnect', () => {
     console.log('Usuário desconectado:', socket.id);
-    // Remove da fila caso o paciente feche o app
-    filaPacientes = filaPacientes.filter(p => p.id !== socket.id);
-    io.emit('atualizacaoFila', filaPacientes);
+    const tamanho = filaPacientes.length;
+    filaPacientes = filaPacientes.filter((p) => p.id !== socket.id);
+    if (filaPacientes.length !== tamanho) transmitirFila();
   });
 });
 
-// Rota básica de teste
 app.get('/', (req, res) => {
   res.send('API Pronto-Socorro Online Dr. Feridas operando com sucesso!');
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`Servidor rodando na porta ${PORT}`);
-});
+server.listen(PORT, () => console.log(`Servidor rodando na porta ${PORT}`));

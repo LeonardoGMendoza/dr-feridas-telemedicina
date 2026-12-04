@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:socket_io_client/socket_io_client.dart' as IO;
 import 'package:url_launcher/url_launcher.dart';
 
@@ -12,6 +13,8 @@ class MedicoScreen extends StatefulWidget {
 class _MedicoScreenState extends State<MedicoScreen> {
   late IO.Socket socket;
   List filaPacientes = [];
+  // Deve ser igual à variável MEDICO_KEY configurada no servidor (Render)
+  static const chaveMedico = 'drferidas-2026-xyz';
 
   // Banco de Dados Falso (Mock) de Prontuários
   String obterHistorico(String? nome) {
@@ -47,9 +50,19 @@ class _MedicoScreenState extends State<MedicoScreen> {
 
     socket.onConnect((_) {
       print('Médico conectado ao servidor');
+      // Só quem se identifica como médico recebe a fila completa
+      socket.emit('entrarComoMedico', {'chave': chaveMedico});
     });
 
-    socket.on('atualizacaoFila', (dados) {
+    socket.on('acessoNegado', (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Acesso médico negado pelo servidor.'), backgroundColor: Colors.red),
+        );
+      }
+    });
+
+    socket.on('filaMedico', (dados) {
       if (mounted) {
         setState(() {
           filaPacientes = dados as List;
@@ -67,7 +80,8 @@ class _MedicoScreenState extends State<MedicoScreen> {
       final salaVideo = 'dr-feridas-$pacienteId';
 
       // 2. Avisamos o servidor para tirar ele da fila e mandar o paciente para a sala
-      socket.emit('atenderProximo', 'Dr. Evandro');
+      final u = FirebaseAuth.instance.currentUser;
+      socket.emit('atenderProximo', u?.displayName ?? u?.email ?? 'Médico');
       
       // 3. O médico abre a sala IMEDIATAMENTE no momento do clique!
       // Isso dribla o bloqueador de pop-ups do iPhone (Safari), que bloqueia links
@@ -167,7 +181,9 @@ class _MedicoScreenState extends State<MedicoScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text('Motivo Hoje: ${paciente['queixa']}', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent)),
+                                  Text('Motivo: ${paciente['motivo']}', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent)),
+                                  const SizedBox(height: 4),
+                                  Text('Triagem: ${paciente['triagem']}'),
                                   const SizedBox(height: 8),
                                   Text(
                                     'Historico (Prontuario):\n${obterHistorico(paciente['nome'])}',
